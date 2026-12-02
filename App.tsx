@@ -262,7 +262,13 @@ const ROLE_TABS: Record<AppRole, Omit<NavTab, 'badge'>[]> = {
       path: '/admin/settings',
       activeIcon: 'settings',
       inactiveIcon: 'settings-outline',
-      matchPrefixes: ['/admin/settings', '/admin/policies', '/admin/audit-logs', '/admin/notifications'],
+      matchPrefixes: [
+        '/admin/settings',
+        '/admin/policies',
+        '/admin/audit-logs',
+        '/admin/notifications',
+        '/admin/ai-assistant',
+      ],
     },
   ],
 };
@@ -518,9 +524,12 @@ function SkillBridgeWebView() {
             domStorageEnabled
             sharedCookiesEnabled
             thirdPartyCookiesEnabled
+            allowFileAccess
             allowsBackForwardNavigationGestures
             pullToRefreshEnabled
             allowsInlineMediaPlayback
+            mediaPlaybackRequiresUserAction={false}
+            mediaCapturePermissionGrantType="grantIfSameHostElsePrompt"
             setSupportMultipleWindows={false}
             injectedJavaScriptBeforeContentLoaded={BEFORE_LOAD_MOBILE_BRIDGE_JS}
             injectedJavaScript={MOBILE_TOUCH_POLISH_JS}

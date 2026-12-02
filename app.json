@@ -16,11 +16,16 @@
       "bundleIdentifier": "edu.dntu.skillbridge",
       "infoPlist": {
         "NSCameraUsageDescription": "Ứng dụng cần quyền camera để chụp ảnh đại diện hoặc minh chứng dự án.",
-        "NSPhotoLibraryUsageDescription": "Ứng dụng cần quyền truy cập thư viện ảnh để tải lên hồ sơ và minh chứng."
+        "NSPhotoLibraryUsageDescription": "Ứng dụng cần quyền truy cập thư viện ảnh để tải lên hồ sơ và minh chứng.",
+        "NSMicrophoneUsageDescription": "Ứng dụng cần quyền micro để nhập liệu bằng giọng nói cho Trợ lý AI.",
+        "NSSpeechRecognitionUsageDescription": "Ứng dụng sử dụng nhận diện giọng nói tiếng Việt khi trò chuyện với Cú Trí Tuệ AI."
       }
     },
     "android": {
       "package": "edu.dntu.skillbridge",
+      "permissions": [
+        "android.permission.RECORD_AUDIO"
+      ],
       "adaptiveIcon": {
         "backgroundColor": "#ffffff",
         "foregroundImage": "./assets/android-icon-foreground.png",
