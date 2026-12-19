@@ -1,12 +1,26 @@
 import { Ionicons } from '@expo/vector-icons';
+import {
+  AudioModule,
+  RecordingPresets,
+  setAudioModeAsync,
+  useAudioRecorder,
+} from 'expo-audio';
+import Constants from 'expo-constants';
+import { File, Paths } from 'expo-file-system';
+import * as Linking from 'expo-linking';
+import * as Notifications from 'expo-notifications';
+import * as Sharing from 'expo-sharing';
+import * as Speech from 'expo-speech';
 import { StatusBar } from 'expo-status-bar';
+import * as WebBrowser from 'expo-web-browser';
 import { type ComponentProps, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   BackHandler,
   Image,
   Keyboard,
-  Linking,
+  PermissionsAndroid,
+  type Permission,
   Platform,
   Pressable,
   StyleSheet,
@@ -17,15 +31,41 @@ import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import WebView, { type WebViewMessageEvent, type WebViewNavigation } from 'react-native-webview';
 import type { ShouldStartLoadRequest } from 'react-native-webview/lib/WebViewTypes';
 
-const DEFAULT_APP_URL = 'https://skill-bridge-frontend-swart.vercel.app';
-const APP_URL = (process.env.EXPO_PUBLIC_APP_URL?.trim() || DEFAULT_APP_URL).replace(/\/+$/, '');
-const APP_HOST = new URL(APP_URL).host;
+Notifications.setNotificationHandler({
+  handleNotification: async () => ({
+    shouldPlaySound: true,
+    shouldSetBadge: true,
+    shouldShowBanner: true,
+    shouldShowList: true,
+  }),
+});
 
-const BRAND_COLOR = '#ad222b';
-const INACTIVE_COLOR = '#64748b';
+const DEFAULT_APP_URL = 'https://skill-bridge-frontend-swart.vercel.app';
+const DEFAULT_APP_HOST = 'skill-bridge-frontend-swart.vercel.app';
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function resolveAppUrlConfig(): { appUrl: string; appHost: string } {
+  const raw = (process.env.EXPO_PUBLIC_APP_URL?.trim() || DEFAULT_APP_URL).replace(/\/+$/, '');
+  try {
+    const parsed = new URL(raw);
+    const isAllowed = parsed.protocol === 'https:' || (__DEV__ && parsed.protocol === 'http:');
+    if (isAllowed && parsed.host) {
+      return { appUrl: raw, appHost: parsed.host };
+    }
+  } catch {
+    // EXPO_PUBLIC_APP_URL malformed — fall back to production Cloud URL.
+  }
+  return { appUrl: DEFAULT_APP_URL, appHost: DEFAULT_APP_HOST };
+}
+
+const { appUrl: APP_URL, appHost: APP_HOST } = resolveAppUrlConfig();
+
+const DEFAULT_BRAND_COLOR = '#ad222b';
+const DEFAULT_ACCENT_TINT = 'rgba(173, 34, 43, 0.11)';
 
 type IoniconName = ComponentProps<typeof Ionicons>['name'];
 type AppRole = 'guest' | 'student' | 'company' | 'lecturer' | 'admin';
+type ResolvedTheme = 'light' | 'dark';
 
 interface NavTab {
   key: string;
@@ -44,6 +84,19 @@ interface WebBridgeMessage {
   unreadCount?: number;
   hideBottomBar?: boolean;
   pathname?: string;
+  locale?: string;
+  resolvedTheme?: ResolvedTheme;
+  accentPrimary?: string;
+  accentTint?: string;
+  tabLabels?: Record<string, string>;
+  isOpen?: boolean;
+  isDntuOnly?: boolean;
+  fileName?: string;
+  mimeType?: string;
+  base64?: string;
+  text?: string;
+  rate?: number;
+  lang?: string;
 }
 
 const ROLE_TABS: Record<AppRole, Omit<NavTab, 'badge'>[]> = {
@@ -97,7 +150,7 @@ const ROLE_TABS: Record<AppRole, Omit<NavTab, 'badge'>[]> = {
       path: '/student/dashboard',
       activeIcon: 'grid',
       inactiveIcon: 'grid-outline',
-      matchPrefixes: ['/student/dashboard'],
+      matchPrefixes: ['/student/dashboard', '/student/assistant'],
     },
     {
       key: 'st-projects',
@@ -146,7 +199,7 @@ const ROLE_TABS: Record<AppRole, Omit<NavTab, 'badge'>[]> = {
       path: '/company/dashboard',
       activeIcon: 'grid',
       inactiveIcon: 'grid-outline',
-      matchPrefixes: ['/company/dashboard'],
+      matchPrefixes: ['/company/dashboard', '/company/assistant'],
     },
     {
       key: 'co-projects',
@@ -188,7 +241,7 @@ const ROLE_TABS: Record<AppRole, Omit<NavTab, 'badge'>[]> = {
       path: '/lecturer/dashboard',
       activeIcon: 'grid',
       inactiveIcon: 'grid-outline',
-      matchPrefixes: ['/lecturer/dashboard'],
+      matchPrefixes: ['/lecturer/dashboard', '/lecturer/assistant'],
     },
     {
       key: 'le-projects',
@@ -267,6 +320,8 @@ const ROLE_TABS: Record<AppRole, Omit<NavTab, 'badge'>[]> = {
         '/admin/policies',
         '/admin/audit-logs',
         '/admin/notifications',
+        '/admin/messages',
+        '/admin/assistant',
         '/admin/ai-assistant',
       ],
     },
@@ -296,6 +351,38 @@ const MOBILE_TOUCH_POLISH_JS = `
       style.textContent = '* { -webkit-tap-highlight-color: transparent; } html, body { overscroll-behavior-y: contain; }';
       document.head.appendChild(style);
     }
+    if (!window.__sbBlobInterceptorInstalled) {
+      window.__sbBlobInterceptorInstalled = true;
+      document.addEventListener('click', function(ev) {
+        var el = ev.target;
+        while (el && el.tagName !== 'A') el = el.parentElement;
+        if (!el || !el.getAttribute) return;
+        var href = el.getAttribute('href') || '';
+        if (href.indexOf('blob:') !== 0) return;
+        ev.preventDefault();
+        var fileName = el.getAttribute('download') || ('skillbridge-export-' + Date.now() + '.csv');
+        fetch(href)
+          .then(function(r) { return r.blob(); })
+          .then(function(blob) {
+            var reader = new FileReader();
+            reader.onloadend = function() {
+              var result = typeof reader.result === 'string' ? reader.result : '';
+              var comma = result.indexOf(',');
+              var base64 = comma >= 0 ? result.slice(comma + 1) : result;
+              if (window.ReactNativeWebView && window.ReactNativeWebView.postMessage) {
+                window.ReactNativeWebView.postMessage(JSON.stringify({
+                  type: 'SB_DOWNLOAD_FILE',
+                  fileName: fileName,
+                  mimeType: blob.type || 'application/octet-stream',
+                  base64: base64
+                }));
+              }
+            };
+            reader.readAsDataURL(blob);
+          })
+          .catch(function() {});
+      }, true);
+    }
   })();
   true;
 `;
@@ -317,7 +404,15 @@ function inferRoleFromPath(pathname: string, currentRole: AppRole): AppRole {
   if (pathname.startsWith('/company') || pathname.startsWith('/onboarding/company')) return 'company';
   if (pathname.startsWith('/lecturer')) return 'lecturer';
   if (pathname.startsWith('/admin')) return 'admin';
-  if (pathname.startsWith('/login') || pathname.startsWith('/register')) return 'guest';
+  if (
+    pathname.startsWith('/login') ||
+    pathname.startsWith('/register') ||
+    pathname.startsWith('/forgot-password') ||
+    pathname.startsWith('/reset-password') ||
+    pathname.startsWith('/verify-email')
+  ) {
+    return 'guest';
+  }
   return currentRole;
 }
 
@@ -328,9 +423,63 @@ function isTabActive(tab: NavTab, pathname: string): boolean {
   return tab.matchPrefixes.some((prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`));
 }
 
+function resolveDeepLinkPath(rawUrl: string, currentHost: string): string | null {
+  try {
+    const parsed = Linking.parse(rawUrl);
+    if (rawUrl.startsWith('http://') || rawUrl.startsWith('https://')) {
+      const webUrl = new URL(rawUrl);
+      if (webUrl.host !== APP_HOST && webUrl.host !== currentHost) return null;
+      return `${webUrl.pathname || '/'}${webUrl.search || ''}`;
+    }
+
+    const cleanPath = (parsed.path || '').replace(/^\/+/, '');
+    if (!cleanPath || cleanPath.startsWith('auth/google')) {
+      return null;
+    }
+
+    const search = new URLSearchParams();
+    if (parsed.queryParams) {
+      for (const [key, val] of Object.entries(parsed.queryParams)) {
+        if (typeof val === 'string') {
+          search.set(key, val);
+        }
+      }
+    }
+    const qs = search.toString();
+    return `/${cleanPath}${qs ? `?${qs}` : ''}`;
+  } catch {
+    return null;
+  }
+}
+
+function parseHashFragment(url: string): Record<string, string> {
+  const hashIdx = url.indexOf('#');
+  if (hashIdx < 0) return {};
+  const fragment = url.slice(hashIdx + 1);
+  const out: Record<string, string> = {};
+  for (const part of fragment.split('&')) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    const key = decodeURIComponent(part.slice(0, eq));
+    const val = decodeURIComponent(part.slice(eq + 1));
+    out[key] = val;
+  }
+  return out;
+}
+
+async function ensureAndroidPermission(permission: Permission): Promise<boolean> {
+  if (Platform.OS !== 'android') return true;
+  const already = await PermissionsAndroid.check(permission);
+  if (already) return true;
+  const result = await PermissionsAndroid.request(permission);
+  return result === PermissionsAndroid.RESULTS.GRANTED;
+}
+
 function SkillBridgeWebView() {
   const webViewRef = useRef<WebView<object>>(null);
   const [baseUrl, setBaseUrl] = useState(APP_URL);
+  const [initialPath, setInitialPath] = useState<string>('');
+  const [initialUrlResolved, setInitialUrlResolved] = useState(false);
   const [canGoBack, setCanGoBack] = useState(false);
   const [isInitialLoad, setIsInitialLoad] = useState(true);
   const [hasError, setHasError] = useState(false);
@@ -340,7 +489,21 @@ function SkillBridgeWebView() {
   const [role, setRole] = useState<AppRole>('guest');
   const [unreadCount, setUnreadCount] = useState(0);
   const [webHideBottomBar, setWebHideBottomBar] = useState(false);
+  const [aiPanelOpen, setAiPanelOpen] = useState(false);
+  const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>('light');
+  const [accentPrimary, setAccentPrimary] = useState(DEFAULT_BRAND_COLOR);
+  const [accentTint, setAccentTint] = useState(DEFAULT_ACCENT_TINT);
+  const [tabLabels, setTabLabels] = useState<Record<string, string>>({});
   const [isKeyboardVisible, setIsKeyboardVisible] = useState(false);
+  const expoPushTokenRef = useRef<string | null>(null);
+
+  const audioRecorder = useAudioRecorder({
+    ...RecordingPresets.HIGH_QUALITY,
+    isMeteringEnabled: true,
+  });
+  const isRecordingVoiceRef = useRef(false);
+  const meteringTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const voiceAutoStopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const activeHost = useMemo(() => {
     try {
@@ -349,6 +512,128 @@ function SkillBridgeWebView() {
       return APP_HOST;
     }
   }, [baseUrl]);
+
+  const dispatchWindowEvent = useCallback((eventName: string, detail: unknown) => {
+    webViewRef.current?.injectJavaScript(
+      `window.dispatchEvent(new CustomEvent(${JSON.stringify(eventName)}, { detail: ${JSON.stringify(detail)} })); true;`,
+    );
+  }, []);
+
+  const navigateInWebView = useCallback(
+    (path: string) => {
+      if (!path.startsWith('/') || path.startsWith('//')) return;
+      const targetUrl = `${baseUrl}${path}`;
+      webViewRef.current?.injectJavaScript(`
+        (function() {
+          if (typeof window.__SB_NAVIGATE__ === 'function') {
+            window.__SB_NAVIGATE__(${JSON.stringify(path)});
+          } else {
+            window.location.assign(${JSON.stringify(targetUrl)});
+          }
+        })();
+        true;
+      `);
+    },
+    [baseUrl],
+  );
+
+  // Kiểm tra deep link khởi động app (ví dụ link /reset-password?token=... từ email)
+  useEffect(() => {
+    let mounted = true;
+    void Linking.getInitialURL()
+      .then((url) => {
+        if (!mounted || !url) return;
+        const targetPath = resolveDeepLinkPath(url, activeHost);
+        if (targetPath) {
+          setInitialPath(targetPath);
+        }
+      })
+      .finally(() => {
+        if (mounted) setInitialUrlResolved(true);
+      });
+    return () => {
+      mounted = false;
+    };
+  }, [activeHost]);
+
+  // Lắng nghe deep link khi app đang mở ở nền
+  useEffect(() => {
+    const sub = Linking.addEventListener('url', ({ url }) => {
+      const targetPath = resolveDeepLinkPath(url, activeHost);
+      if (targetPath) {
+        navigateInWebView(targetPath);
+      }
+    });
+    return () => sub.remove();
+  }, [activeHost, navigateInWebView]);
+
+  // Đăng ký push notifications thật + điều hướng khi người dùng bấm vào thông báo
+  useEffect(() => {
+    let active = true;
+    async function registerPush() {
+      try {
+        if (Platform.OS === 'android') {
+          await Notifications.setNotificationChannelAsync('default', {
+            name: 'DNTU SkillBridge',
+            importance: Notifications.AndroidImportance.MAX,
+            vibrationPattern: [0, 250, 250, 250],
+            lightColor: '#ad222b',
+          });
+          await ensureAndroidPermission('android.permission.POST_NOTIFICATIONS' as Permission);
+        }
+
+        const existing = await Notifications.getPermissionsAsync();
+        let finalStatus = existing.status;
+        if (finalStatus !== 'granted') {
+          const requested = await Notifications.requestPermissionsAsync();
+          finalStatus = requested.status;
+        }
+        if (finalStatus !== 'granted') return;
+
+        const extraProjectId = (
+          Constants.expoConfig?.extra as { eas?: { projectId?: unknown } } | undefined
+        )?.eas?.projectId;
+        const rawProjectId =
+          process.env.EXPO_PUBLIC_EAS_PROJECT_ID?.trim() ||
+          (typeof extraProjectId === 'string' ? extraProjectId.trim() : '');
+        const tokenRes = await Notifications.getExpoPushTokenAsync(
+          UUID_REGEX.test(rawProjectId) ? { projectId: rawProjectId } : undefined,
+        );
+        if (active && tokenRes?.data) {
+          expoPushTokenRef.current = tokenRes.data;
+          dispatchWindowEvent('sb:push-token', {
+            token: tokenRes.data,
+            platform: Platform.OS,
+          });
+        }
+      } catch {
+        // Bỏ qua khi chạy dev offline hoặc chưa cấu hình EAS projectId
+      }
+    }
+
+    void registerPush();
+
+    const responseSub = Notifications.addNotificationResponseReceivedListener((response) => {
+      const data = response.notification.request.content.data as {
+        actionUrl?: unknown;
+        url?: unknown;
+      };
+      const target =
+        typeof data?.actionUrl === 'string'
+          ? data.actionUrl
+          : typeof data?.url === 'string'
+            ? data.url
+            : null;
+      if (target && target.startsWith('/')) {
+        navigateInWebView(target);
+      }
+    });
+
+    return () => {
+      active = false;
+      responseSub.remove();
+    };
+  }, [dispatchWindowEvent, navigateInWebView]);
 
   // Ẩn thanh bottom navbar khi mở bàn phím trên Android để không che form nhập liệu.
   useEffect(() => {
@@ -377,6 +662,101 @@ function SkillBridgeWebView() {
     return () => subscription.remove();
   }, [canGoBack]);
 
+  const stopVoiceTimers = useCallback(() => {
+    if (meteringTimerRef.current) {
+      clearInterval(meteringTimerRef.current);
+      meteringTimerRef.current = null;
+    }
+    if (voiceAutoStopTimerRef.current) {
+      clearTimeout(voiceAutoStopTimerRef.current);
+      voiceAutoStopTimerRef.current = null;
+    }
+  }, []);
+
+  const stopNativeVoiceRecording = useCallback(async () => {
+    stopVoiceTimers();
+    if (!isRecordingVoiceRef.current) return;
+    isRecordingVoiceRef.current = false;
+
+    try {
+      await audioRecorder.stop();
+      await setAudioModeAsync({ allowsRecording: false, playsInSilentMode: true });
+      const uri = audioRecorder.uri;
+      if (!uri) {
+        dispatchWindowEvent('sb:voice-event', { status: 'stopped' });
+        return;
+      }
+      const recordedFile = new File(uri);
+      const audioBase64 = await recordedFile.base64();
+      try {
+        recordedFile.delete();
+      } catch {
+        // Bỏ qua lỗi xóa file tạm cache
+      }
+      dispatchWindowEvent('sb:voice-event', {
+        status: 'audio',
+        audioBase64,
+        mimeType: 'audio/mp4',
+      });
+    } catch {
+      dispatchWindowEvent('sb:voice-event', {
+        status: 'error',
+        error: 'Không thể xử lý bản ghi âm. Vui lòng thử lại.',
+      });
+    }
+  }, [audioRecorder, dispatchWindowEvent, stopVoiceTimers]);
+
+  const startNativeVoiceRecording = useCallback(async () => {
+    if (isRecordingVoiceRef.current) {
+      await stopNativeVoiceRecording();
+      return;
+    }
+
+    try {
+      const androidGranted = await ensureAndroidPermission(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO);
+      const audioPerm = await AudioModule.requestRecordingPermissionsAsync();
+      if (!androidGranted || !audioPerm.granted) {
+        dispatchWindowEvent('sb:voice-event', {
+          status: 'error',
+          error: 'Ứng dụng chưa được cấp quyền micro để nhập liệu bằng giọng nói.',
+        });
+        return;
+      }
+
+      await setAudioModeAsync({ allowsRecording: true, playsInSilentMode: true });
+      await audioRecorder.prepareToRecordAsync();
+      audioRecorder.record();
+      isRecordingVoiceRef.current = true;
+      dispatchWindowEvent('sb:voice-event', { status: 'listening' });
+
+      meteringTimerRef.current = setInterval(() => {
+        if (!isRecordingVoiceRef.current) return;
+        const st = audioRecorder.getStatus();
+        const db = typeof st.metering === 'number' ? st.metering : -60;
+        const normalized = Math.max(0, Math.min(1, (db + 60) / 60));
+        dispatchWindowEvent('sb:voice-event', { status: 'metering', level: normalized });
+      }, 120);
+
+      voiceAutoStopTimerRef.current = setTimeout(() => {
+        void stopNativeVoiceRecording();
+      }, 20_000);
+    } catch {
+      isRecordingVoiceRef.current = false;
+      stopVoiceTimers();
+      dispatchWindowEvent('sb:voice-event', {
+        status: 'error',
+        error: 'Không thể khởi động micro trên thiết bị này.',
+      });
+    }
+  }, [audioRecorder, dispatchWindowEvent, stopNativeVoiceRecording, stopVoiceTimers]);
+
+  useEffect(() => {
+    return () => {
+      stopVoiceTimers();
+      Speech.stop();
+    };
+  }, [stopVoiceTimers]);
+
   const handleNavigationStateChange = useCallback(
     (navState: WebViewNavigation) => {
       setCanGoBack(navState.canGoBack);
@@ -388,68 +768,220 @@ function SkillBridgeWebView() {
     [activeHost],
   );
 
-  const handleWebMessage = useCallback((event: WebViewMessageEvent) => {
-    try {
-      const data = JSON.parse(event.nativeEvent.data) as WebBridgeMessage;
-      if (data.type === 'SB_STATE') {
-        if (data.role) setRole(data.role);
-        if (typeof data.unreadCount === 'number') setUnreadCount(data.unreadCount);
-        if (typeof data.hideBottomBar === 'boolean') setWebHideBottomBar(data.hideBottomBar);
-        if (typeof data.pathname === 'string' && data.pathname.startsWith('/')) {
-          setCurrentPath(data.pathname);
+  const handleGoogleAuthStart = useCallback(
+    async (isDntuOnly: boolean) => {
+      try {
+        const redirectUrl = Linking.createURL('auth/google');
+        const authUrl = `${baseUrl}/auth/mobile-google?returnUrl=${encodeURIComponent(redirectUrl)}&dntuOnly=${isDntuOnly ? '1' : '0'}`;
+        const result = await WebBrowser.openAuthSessionAsync(authUrl, redirectUrl);
+        if (result.type === 'success' && result.url) {
+          const params = parseHashFragment(result.url);
+          if (params.credential) {
+            dispatchWindowEvent('sb:google-auth-result', { credential: params.credential });
+            return;
+          }
+          dispatchWindowEvent('sb:google-auth-result', {
+            error: params.error || 'cancelled',
+          });
+          return;
         }
+        dispatchWindowEvent('sb:google-auth-result', { error: 'cancelled' });
+      } catch {
+        dispatchWindowEvent('sb:google-auth-result', {
+          error: 'Không thể mở cửa sổ đăng nhập Google trên thiết bị.',
+        });
       }
-    } catch {
-      // Bỏ qua message không phải JSON của bridge
-    }
-  }, []);
+    },
+    [baseUrl, dispatchWindowEvent],
+  );
 
-  const handleShouldStartLoadWithRequest = useCallback((request: ShouldStartLoadRequest) => {
-    const { url } = request;
+  const handleDownloadFile = useCallback(
+    async (fileName?: string, mimeType?: string, base64?: string) => {
+      if (!base64) return;
+      try {
+        const cleanName = (fileName || `skillbridge-export-${Date.now()}.csv`)
+          .replace(/[^a-zA-Z0-9._-]/g, '_')
+          .slice(0, 100);
+        const target = new File(Paths.cache, cleanName);
+        target.create({ overwrite: true });
+        await target.write(base64, { encoding: 'base64' });
+        if (await Sharing.isAvailableAsync()) {
+          await Sharing.shareAsync(target.uri, {
+            mimeType: mimeType || 'application/octet-stream',
+            dialogTitle: cleanName,
+          });
+        }
+      } catch {
+        // Bỏ qua lỗi lưu/chia sẻ tệp
+      }
+    },
+    [],
+  );
 
-    if (url.startsWith('about:') || url.startsWith('blob:') || url.startsWith('data:')) {
-      return true;
-    }
+  const handleWebMessage = useCallback(
+    (event: WebViewMessageEvent) => {
+      try {
+        const data = JSON.parse(event.nativeEvent.data) as WebBridgeMessage;
+        switch (data.type) {
+          case 'SB_STATE':
+            if (data.role) setRole(data.role);
+            if (typeof data.unreadCount === 'number') setUnreadCount(data.unreadCount);
+            if (typeof data.hideBottomBar === 'boolean') setWebHideBottomBar(data.hideBottomBar);
+            if (typeof data.pathname === 'string' && data.pathname.startsWith('/')) {
+              setCurrentPath(data.pathname);
+            }
+            if (data.resolvedTheme === 'dark' || data.resolvedTheme === 'light') {
+              setResolvedTheme(data.resolvedTheme);
+            }
+            if (typeof data.accentPrimary === 'string' && data.accentPrimary.startsWith('#')) {
+              setAccentPrimary(data.accentPrimary);
+            }
+            if (typeof data.accentTint === 'string' && data.accentTint.length > 0) {
+              setAccentTint(data.accentTint);
+            }
+            if (data.tabLabels && typeof data.tabLabels === 'object') {
+              setTabLabels(data.tabLabels);
+            }
+            break;
 
-    try {
-      const parsed = new URL(url);
-      if (parsed.host === activeHost || parsed.host === APP_HOST) {
+          case 'SB_THEME':
+            if (data.resolvedTheme === 'dark' || data.resolvedTheme === 'light') {
+              setResolvedTheme(data.resolvedTheme);
+            }
+            if (typeof data.accentPrimary === 'string' && data.accentPrimary.startsWith('#')) {
+              setAccentPrimary(data.accentPrimary);
+            }
+            if (typeof data.accentTint === 'string' && data.accentTint.length > 0) {
+              setAccentTint(data.accentTint);
+            }
+            break;
+
+          case 'SB_AI_PANEL':
+            if (typeof data.isOpen === 'boolean') {
+              setAiPanelOpen(data.isOpen);
+            }
+            break;
+
+          case 'SB_GOOGLE_AUTH_START':
+            void handleGoogleAuthStart(Boolean(data.isDntuOnly));
+            break;
+
+          case 'SB_DOWNLOAD_FILE':
+            void handleDownloadFile(data.fileName, data.mimeType, data.base64);
+            break;
+
+          case 'SB_VOICE_START':
+            void startNativeVoiceRecording();
+            break;
+
+          case 'SB_VOICE_STOP':
+            void stopNativeVoiceRecording();
+            break;
+
+          case 'SB_TTS_SPEAK':
+            if (typeof data.text === 'string' && data.text.trim().length > 0) {
+              Speech.stop();
+              Speech.speak(data.text, {
+                language: data.lang || 'vi-VN',
+                rate: typeof data.rate === 'number' ? data.rate : 1.0,
+                onStart: () => dispatchWindowEvent('sb:tts-event', { status: 'started' }),
+                onDone: () => dispatchWindowEvent('sb:tts-event', { status: 'done' }),
+                onStopped: () => dispatchWindowEvent('sb:tts-event', { status: 'done' }),
+                onError: () => dispatchWindowEvent('sb:tts-event', { status: 'error' }),
+              });
+            }
+            break;
+
+          case 'SB_TTS_STOP':
+            Speech.stop();
+            dispatchWindowEvent('sb:tts-event', { status: 'done' });
+            break;
+
+          case 'SB_REQUEST_PUSH_TOKEN':
+            if (expoPushTokenRef.current) {
+              dispatchWindowEvent('sb:push-token', {
+                token: expoPushTokenRef.current,
+                platform: Platform.OS,
+              });
+            }
+            break;
+        }
+      } catch {
+        // Bỏ qua message không phải JSON của bridge
+      }
+    },
+    [
+      dispatchWindowEvent,
+      handleDownloadFile,
+      handleGoogleAuthStart,
+      startNativeVoiceRecording,
+      stopNativeVoiceRecording,
+    ],
+  );
+
+  const handleShouldStartLoadWithRequest = useCallback(
+    (request: ShouldStartLoadRequest) => {
+      const { url, isTopFrame } = request;
+
+      if (url.startsWith('about:') || url.startsWith('blob:')) {
         return true;
       }
 
-      if (
-        parsed.protocol === 'http:' ||
-        parsed.protocol === 'https:' ||
-        parsed.protocol === 'mailto:' ||
-        parsed.protocol === 'tel:'
-      ) {
-        void Linking.openURL(url);
+      if (url.startsWith('file:') || url.startsWith('javascript:') || url.startsWith('data:')) {
         return false;
       }
-    } catch {
-      return true;
-    }
 
-    return true;
-  }, [activeHost]);
+      try {
+        const parsed = new URL(url);
+        const isAllowedHttpScheme =
+          parsed.protocol === 'https:' || (__DEV__ && parsed.protocol === 'http:');
+
+        // Giữ iframe nhúng bên thứ 3 (như Google Identity / reCAPTCHA / YouTube embed) bên trong WebView
+        if (isTopFrame === false) {
+          return isAllowedHttpScheme;
+        }
+
+        if (isAllowedHttpScheme && (parsed.host === activeHost || parsed.host === APP_HOST)) {
+          return true;
+        }
+
+        if (isAllowedHttpScheme) {
+          void WebBrowser.openBrowserAsync(url);
+          return false;
+        }
+
+        if (parsed.protocol === 'mailto:' || parsed.protocol === 'tel:') {
+          void Linking.openURL(url);
+          return false;
+        }
+
+        return false;
+      } catch {
+        return false;
+      }
+    },
+    [activeHost],
+  );
 
   const tabs = useMemo<NavTab[]>(() => {
     const baseTabs = ROLE_TABS[role] ?? ROLE_TABS.guest;
     return baseTabs.map((tab) => ({
       ...tab,
+      label: tabLabels[tab.key] || tab.label,
       badge: tab.key.endsWith('messages') && unreadCount > 0 ? unreadCount : undefined,
     }));
-  }, [role, unreadCount]);
+  }, [role, tabLabels, unreadCount]);
 
   const activeTabKey = useMemo(() => {
     const matched = tabs.find((tab) => isTabActive(tab, currentPath));
     return matched?.key ?? '';
   }, [tabs, currentPath]);
 
-  // Tự ẩn bottom bar khi đang mở khung hội thoại chat chi tiết (?c=...) hoặc mở bàn phím
+  // Tự ẩn bottom bar khi đang mở khung hội thoại chat chi tiết (?c=...), Trợ lý AI hoặc mở bàn phím
   const isInChatThread =
     currentPath.endsWith('/messages') && currentSearch.includes('c=');
-  const shouldShowBottomBar = !isKeyboardVisible && !webHideBottomBar && !isInChatThread;
+  const shouldShowBottomBar =
+    !isKeyboardVisible && !webHideBottomBar && !aiPanelOpen && !isInChatThread;
 
   const handleTabPress = useCallback(
     (tab: NavTab) => {
@@ -460,7 +992,6 @@ function SkillBridgeWebView() {
         return;
       }
 
-      const targetUrl = `${baseUrl}${tab.path}`;
       if (currentPath === tab.path) {
         webViewRef.current?.injectJavaScript(
           'window.scrollTo({ top: 0, behavior: "smooth" }); true;',
@@ -468,11 +999,9 @@ function SkillBridgeWebView() {
         return;
       }
 
-      webViewRef.current?.injectJavaScript(
-        `window.location.assign(${JSON.stringify(targetUrl)}); true;`,
-      );
+      navigateInWebView(tab.path);
     },
-    [baseUrl, currentPath, hasError],
+    [currentPath, hasError, navigateInWebView],
   );
 
   const handleRetry = useCallback(() => {
@@ -483,54 +1012,86 @@ function SkillBridgeWebView() {
 
   const handleSwitchToCloud = useCallback(() => {
     setBaseUrl(DEFAULT_APP_URL);
+    setInitialPath('');
     setHasError(false);
     setIsInitialLoad(true);
   }, []);
 
-  return (
-    <View style={styles.root}>
-      <StatusBar style="dark" />
+  const isDark = resolvedTheme === 'dark';
+  const surfaceBg = isDark ? '#0f172a' : '#ffffff';
+  const borderColor = isDark ? '#1e293b' : '#e2e8f0';
+  const inactiveColor = isDark ? '#94a3b8' : '#64748b';
+  const titleColor = isDark ? '#f8fafc' : '#111827';
+  const bodyColor = isDark ? '#cbd5e1' : '#6b7280';
 
-      <SafeAreaView style={styles.webArea} edges={['top', 'left', 'right']}>
+  const sourceUri = useMemo(() => `${baseUrl}${initialPath}`, [baseUrl, initialPath]);
+
+  return (
+    <View style={[styles.root, { backgroundColor: surfaceBg }]}>
+      <StatusBar style={isDark ? 'light' : 'dark'} />
+
+      <SafeAreaView style={[styles.webArea, { backgroundColor: surfaceBg }]} edges={['top', 'left', 'right']}>
         {loadProgress > 0 && loadProgress < 1 && !hasError && (
-          <View style={styles.progressTrack}>
-            <View style={[styles.progressFill, { width: `${Math.round(loadProgress * 100)}%` }]} />
+          <View style={[styles.progressTrack, { backgroundColor: isDark ? '#1e293b' : '#f3f4f6' }]}>
+            <View
+              style={[
+                styles.progressFill,
+                { backgroundColor: accentPrimary, width: `${Math.round(loadProgress * 100)}%` },
+              ]}
+            />
           </View>
         )}
 
         {hasError ? (
           <View style={styles.errorContainer}>
-            <Text style={styles.errorTitle}>Không thể kết nối máy chủ</Text>
-            <Text style={styles.errorMessage}>
-              Không thể truy cập {baseUrl}. Hãy kiểm tra điện thoại đang dùng chung Wi-Fi với máy tính (hoặc chuyển sang bản Cloud).
+            <Text style={[styles.errorTitle, { color: titleColor }]}>Không thể kết nối máy chủ</Text>
+            <Text style={[styles.errorMessage, { color: bodyColor }]}>
+              {__DEV__ && baseUrl !== DEFAULT_APP_URL
+                ? `Không thể truy cập máy chủ phát triển ${baseUrl}. Hãy kiểm tra điện thoại đang dùng chung Wi-Fi với máy tính (hoặc chuyển sang bản Cloud).`
+                : 'Không thể kết nối tới máy chủ DNTU SkillBridge. Vui lòng kiểm tra kết nối mạng (Wi-Fi / 4G) và thử lại.'}
             </Text>
-            <Pressable style={styles.retryButton} onPress={handleRetry}>
+            <Pressable style={[styles.retryButton, { backgroundColor: accentPrimary }]} onPress={handleRetry}>
               <Text style={styles.retryButtonText}>Thử lại</Text>
             </Pressable>
-            {baseUrl !== DEFAULT_APP_URL ? (
+            {__DEV__ && baseUrl !== DEFAULT_APP_URL ? (
               <Pressable style={styles.secondaryButton} onPress={handleSwitchToCloud}>
                 <Text style={styles.secondaryButtonText}>Mở bản Cloud (Vercel)</Text>
               </Pressable>
             ) : null}
           </View>
-        ) : (
+        ) : initialUrlResolved ? (
           <WebView<object>
             ref={webViewRef}
-            source={{ uri: baseUrl }}
-            style={styles.webview}
+            source={{ uri: sourceUri }}
+            style={[styles.webview, { backgroundColor: surfaceBg }]}
             applicationNameForUserAgent="SkillBridgeMobile/1.0"
-            mixedContentMode="always"
+            originWhitelist={__DEV__ ? ['https://*', 'http://*'] : ['https://*']}
+            mixedContentMode={__DEV__ ? 'compatibility' : 'never'}
             javaScriptEnabled
             domStorageEnabled
             sharedCookiesEnabled
             thirdPartyCookiesEnabled
-            allowFileAccess
+            allowFileAccess={false}
+            allowFileAccessFromFileURLs={false}
+            allowUniversalAccessFromFileURLs={false}
             allowsBackForwardNavigationGestures
             pullToRefreshEnabled
             allowsInlineMediaPlayback
             mediaPlaybackRequiresUserAction={false}
             mediaCapturePermissionGrantType="grantIfSameHostElsePrompt"
-            setSupportMultipleWindows={false}
+            setSupportMultipleWindows
+            onOpenWindow={({ nativeEvent }) => {
+              const targetUrl = nativeEvent?.targetUrl;
+              if (!targetUrl) return;
+              try {
+                const parsed = new URL(targetUrl);
+                if (parsed.protocol === 'https:' || (__DEV__ && parsed.protocol === 'http:')) {
+                  void WebBrowser.openBrowserAsync(targetUrl);
+                }
+              } catch {
+                // Bỏ qua URL popup không hợp lệ
+              }
+            }}
             injectedJavaScriptBeforeContentLoaded={BEFORE_LOAD_MOBILE_BRIDGE_JS}
             injectedJavaScript={MOBILE_TOUCH_POLISH_JS}
             onMessage={handleWebMessage}
@@ -545,25 +1106,44 @@ function SkillBridgeWebView() {
               setIsInitialLoad(false);
               setHasError(true);
             }}
+            onHttpError={({ nativeEvent }) => {
+              if (nativeEvent.statusCode < 500) return;
+              try {
+                const parsed = new URL(nativeEvent.url);
+                if (
+                  (parsed.host === activeHost || parsed.host === APP_HOST) &&
+                  !parsed.pathname.startsWith('/api/')
+                ) {
+                  setIsInitialLoad(false);
+                  setHasError(true);
+                }
+              } catch {
+                // Bỏ qua lỗi URL phụ
+              }
+            }}
             onRenderProcessGone={() => webViewRef.current?.reload()}
+            onContentProcessDidTerminate={() => webViewRef.current?.reload()}
           />
-        )}
+        ) : null}
 
         {isInitialLoad && !hasError && (
-          <View style={styles.loadingOverlay} pointerEvents="none">
+          <View style={[styles.loadingOverlay, { backgroundColor: surfaceBg }]} pointerEvents="none">
             <Image
               source={require('./assets/splash-icon.png')}
               style={styles.splashImage}
               resizeMode="contain"
             />
-            <ActivityIndicator size="large" color={BRAND_COLOR} />
-            <Text style={styles.loadingText}>Đang tải DNTU SkillBridge...</Text>
+            <ActivityIndicator size="large" color={accentPrimary} />
+            <Text style={[styles.loadingText, { color: bodyColor }]}>Đang tải DNTU SkillBridge...</Text>
           </View>
         )}
       </SafeAreaView>
 
       {shouldShowBottomBar && (
-        <SafeAreaView style={styles.bottomBarSafe} edges={['bottom', 'left', 'right']}>
+        <SafeAreaView
+          style={[styles.bottomBarSafe, { backgroundColor: surfaceBg, borderTopColor: borderColor }]}
+          edges={['bottom', 'left', 'right']}
+        >
           <View style={styles.bottomBar}>
             {tabs.map((tab) => {
               const isActive = activeTabKey === tab.key;
@@ -575,14 +1155,24 @@ function SkillBridgeWebView() {
                   accessibilityRole="tab"
                   accessibilityState={{ selected: isActive }}
                 >
-                  <View style={[styles.tabPill, isActive && styles.tabPillActive]}>
+                  <View
+                    style={[
+                      styles.tabPill,
+                      isActive && { backgroundColor: accentTint },
+                    ]}
+                  >
                     <Ionicons
                       name={isActive ? tab.activeIcon : tab.inactiveIcon}
                       size={20}
-                      color={isActive ? BRAND_COLOR : INACTIVE_COLOR}
+                      color={isActive ? accentPrimary : inactiveColor}
                     />
                     {tab.badge && tab.badge > 0 ? (
-                      <View style={styles.badge}>
+                      <View
+                        style={[
+                          styles.badge,
+                          { backgroundColor: accentPrimary, borderColor: surfaceBg },
+                        ]}
+                      >
                         <Text style={styles.badgeText}>
                           {tab.badge > 99 ? '99+' : String(tab.badge)}
                         </Text>
@@ -590,7 +1180,11 @@ function SkillBridgeWebView() {
                     ) : null}
                   </View>
                   <Text
-                    style={[styles.tabLabel, isActive && styles.tabLabelActive]}
+                    style={[
+                      styles.tabLabel,
+                      { color: isActive ? accentPrimary : inactiveColor },
+                      isActive && styles.tabLabelActive,
+                    ]}
                     numberOfLines={1}
                   >
                     {tab.label}
@@ -633,7 +1227,7 @@ const styles = StyleSheet.create({
   },
   progressFill: {
     height: '100%',
-    backgroundColor: BRAND_COLOR,
+    backgroundColor: DEFAULT_BRAND_COLOR,
   },
   loadingOverlay: {
     position: 'absolute',
@@ -677,7 +1271,7 @@ const styles = StyleSheet.create({
   },
   retryButton: {
     marginTop: 8,
-    backgroundColor: BRAND_COLOR,
+    backgroundColor: DEFAULT_BRAND_COLOR,
     paddingHorizontal: 24,
     paddingVertical: 12,
     borderRadius: 10,
@@ -736,9 +1330,6 @@ const styles = StyleSheet.create({
     paddingVertical: 4,
     borderRadius: 14,
   },
-  tabPillActive: {
-    backgroundColor: 'rgba(173, 34, 43, 0.11)',
-  },
   badge: {
     position: 'absolute',
     top: -2,
@@ -746,7 +1337,7 @@ const styles = StyleSheet.create({
     minWidth: 16,
     height: 16,
     borderRadius: 8,
-    backgroundColor: BRAND_COLOR,
+    backgroundColor: DEFAULT_BRAND_COLOR,
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: 3,
@@ -761,10 +1352,9 @@ const styles = StyleSheet.create({
   tabLabel: {
     fontSize: 10.5,
     fontWeight: '500',
-    color: INACTIVE_COLOR,
+    color: '#64748b',
   },
   tabLabelActive: {
-    color: BRAND_COLOR,
     fontWeight: '700',
   },
 });
