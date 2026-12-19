@@ -3,9 +3,14 @@
     "name": "DNTU SkillBridge",
     "slug": "dntu-skillbridge",
     "version": "1.0.0",
+    "scheme": "skillbridge",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
-    "userInterfaceStyle": "light",
+    "userInterfaceStyle": "automatic",
+    "plugins": [
+      "expo-notifications",
+      "expo-audio"
+    ],
     "splash": {
       "image": "./assets/splash-icon.png",
       "resizeMode": "contain",
@@ -14,6 +19,9 @@
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "edu.dntu.skillbridge",
+      "associatedDomains": [
+        "applinks:skill-bridge-frontend-swart.vercel.app"
+      ],
       "infoPlist": {
         "NSCameraUsageDescription": "Ứng dụng cần quyền camera để chụp ảnh đại diện hoặc minh chứng dự án.",
         "NSPhotoLibraryUsageDescription": "Ứng dụng cần quyền truy cập thư viện ảnh để tải lên hồ sơ và minh chứng.",
@@ -24,7 +32,66 @@
     "android": {
       "package": "edu.dntu.skillbridge",
       "permissions": [
-        "android.permission.RECORD_AUDIO"
+        "android.permission.RECORD_AUDIO",
+        "android.permission.CAMERA",
+        "android.permission.POST_NOTIFICATIONS"
+      ],
+      "intentFilters": [
+        {
+          "action": "VIEW",
+          "autoVerify": true,
+          "category": [
+            "BROWSABLE",
+            "DEFAULT"
+          ],
+          "data": [
+            {
+              "scheme": "https",
+              "host": "skill-bridge-frontend-swart.vercel.app",
+              "pathPrefix": "/reset-password"
+            },
+            {
+              "scheme": "https",
+              "host": "skill-bridge-frontend-swart.vercel.app",
+              "pathPrefix": "/verify-email"
+            },
+            {
+              "scheme": "https",
+              "host": "skill-bridge-frontend-swart.vercel.app",
+              "pathPrefix": "/login"
+            },
+            {
+              "scheme": "https",
+              "host": "skill-bridge-frontend-swart.vercel.app",
+              "pathPrefix": "/projects"
+            },
+            {
+              "scheme": "https",
+              "host": "skill-bridge-frontend-swart.vercel.app",
+              "pathPrefix": "/student"
+            },
+            {
+              "scheme": "https",
+              "host": "skill-bridge-frontend-swart.vercel.app",
+              "pathPrefix": "/company"
+            },
+            {
+              "scheme": "https",
+              "host": "skill-bridge-frontend-swart.vercel.app",
+              "pathPrefix": "/lecturer"
+            },
+            {
+              "scheme": "https",
+              "host": "skill-bridge-frontend-swart.vercel.app",
+              "pathPrefix": "/admin"
+            },
+            {
+              "scheme": "https",
+              "host": "skill-bridge-frontend-swart.vercel.app",
+              "pathPrefix": "/notifications"
+            }
+          ]
+        }
       ],
       "adaptiveIcon": {
         "backgroundColor": "#ffffff",
@@ -36,6 +103,11 @@
     },
     "web": {
       "favicon": "./assets/favicon.png"
+    },
+    "extra": {
+      "eas": {
+        "projectId": ""
+      }
     }
   }
 }
